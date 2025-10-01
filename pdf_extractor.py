@@ -7,7 +7,16 @@ import re
 import subprocess
 import os
 import hashlib
+import statistics
 from typing import Dict, List, Any
+
+# Import Word extractor
+try:
+    from word_extractor import WordExtractor
+    WORD_EXTRACTOR_AVAILABLE = True
+except ImportError:
+    WORD_EXTRACTOR_AVAILABLE = False
+    print("Word extractor not available.")
 
 class PDFExtractor:
     def __init__(self):
@@ -15,10 +24,48 @@ class PDFExtractor:
         self.tables = []
         self.metadata = {}
     
-    def extract_all_data(self, pdf_path: str) -> Dict[str, Any]:
+    def extract_all_data(self, file_path: str) -> Dict[str, Any]:
+        """Extract all available data from PDF or Word document"""
+        # Determine file type
+        file_ext = os.path.splitext(file_path)[1].lower()
+        
+        if file_ext == '.docx':
+            if WORD_EXTRACTOR_AVAILABLE:
+                word_extractor = WordExtractor()
+                return word_extractor.extract_all_data(file_path)
+            else:
+                return {
+                    'text': '',
+                    'clean_text': '',
+                    'superscripts': [],
+                    'footnotes': [],
+                    'tables': [],
+                    'metadata': {},
+                    'success': False,
+                    'errors': ['Word extractor not available. Check word_extractor.py file.']
+                }
+        elif file_ext == '.pdf':
+            return self.extract_pdf_document(file_path)
+        else:
+            return {
+                'text': '',
+                'clean_text': '',
+                'superscripts': [],
+                'footnotes': [],
+                'tables': [],
+                'metadata': {},
+                'success': False,
+                'errors': [f'Unsupported file type: {file_ext}. Only .pdf and .docx files are supported.']
+            }
+    
+    def extract_pdf_document(self, pdf_path: str) -> Dict[str, Any]:
         """Extract all available data from PDF"""
         result = {
             'text': '',
+            'clean_text': '',
+            'raised_text_analysis': {},
+            'superscripts': [],
+            'footnotes': [],
             'tables': [],
             'metadata': {},
             'success': True,
@@ -46,7 +93,31 @@ class PDFExtractor:
                 pdfplumber_text = ""
             
             # Use the longer text result (usually more complete)
-            result['text'] = pdfplumber_text if len(pdfplumber_text) > len(pypdf2_text) else pypdf2_text
+            raw_text = pdfplumber_text if len(pdfplumber_text) > len(pypdf2_text) else pypdf2_text
+            result['text'] = raw_text
+            
+            # Step 1: Detect superscripts using font size analysis
+            try:
+                print("=== STEP 1: DETECTING SUPERSCRIPTS ===")
+                raised_analysis = self.detect_superscripts(pdf_path, debug=True)
+                
+                # Step 2: Rebuild lines with superscripts and footnotes separated
+                print("\n=== STEP 2: REBUILDING LINES WITH SUPERSCRIPTS AND FOOTNOTES ===")
+                formatting_results = self.format_lines_with_superscripts_and_footnotes(pdf_path, debug=True)
+                
+                # 4. Adjust API output to new structure
+                result['clean_text'] = '\n'.join(formatting_results['lines'])
+                result['superscripts'] = formatting_results['superscripts']
+                result['footnotes'] = formatting_results['footnotes']
+                result['raised_text_analysis'] = raised_analysis  # Keep for backward compatibility
+                
+            except Exception as e:
+                print(f"Superscript processing failed: {e}")
+                result['errors'].append(f"Superscript processing failed: {e}")
+                result['clean_text'] = raw_text
+                result['superscripts'] = []
+                result['footnotes'] = []
+                result['raised_text_analysis'] = {'raised_text': [], 'error': str(e)}
             
             # Extract metadata
             try:
@@ -62,8 +133,6 @@ class PDFExtractor:
                 print(f"Table extraction failed: {e}")
                 result['errors'].append(f"Table extraction failed: {e}")
                 result['tables'] = []
-            
-            # Financial data extraction removed as requested
             
         except Exception as e:
             print(f"Critical error in extract_all_data: {e}")
@@ -293,64 +362,490 @@ class PDFExtractor:
             print(f"Error creating table signature: {e}")
             return f"fallback_{hash(str(df))}"
     
-    def extract_financial_patterns(self, text: str) -> Dict[str, Any]:
-        """Extract common financial data patterns"""
-        # Ensure text is a string
-        if text is None:
-            text = ""
-        text = str(text)
+
+
+
+    def format_text_with_superscripts(self, text: str, raised_text_list: List[Dict]) -> str:
+        """
+        Rebuilds text from page.chars with superscripts inserted at exact coordinates.
+        This ensures proper positioning like "660" + "6" + "7" → "660⁶⁷"
+        """
+        if not raised_text_list:
+            return text
         
-        financial_data = {
-            'amounts': [],
-            'dates': [],
-            'percentages': [],
-            'account_numbers': [],
-            'financial_terms': []
+        # We need to rebuild from the original PDF chars, not the extracted text
+        # For now, use the PDF path from the last extraction
+        return self._rebuild_text_from_chars(raised_text_list)
+    
+    def _rebuild_text_from_chars(self, raised_text_list: List[Dict]) -> str:
+        """
+        Rebuild text from page.chars with superscripts inserted at exact positions
+        """
+        superscript_map = {
+            '0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴',
+            '5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹'
         }
         
-        # Currency amounts (various formats)
-        amount_patterns = [
-            r'\$[\d,]+\.?\d*',  # $1,234.56
-            r'USD\s*[\d,]+\.?\d*',  # USD 1234.56
-            r'[\d,]+\.?\d*\s*USD',  # 1234.56 USD
-            r'\([\d,]+\.?\d*\)',  # (1234.56) - negative amounts
-        ]
+        # Create a set of superscript positions for quick lookup
+        superscript_positions = {}
+        for sup in raised_text_list:
+            if sup['text'].isdigit():
+                key = (sup['page'], round(sup['x'], 1), round(sup['y'], 1))
+                superscript_positions[key] = sup
         
-        for pattern in amount_patterns:
-            matches = re.findall(pattern, text, re.IGNORECASE)
-            financial_data['amounts'].extend(matches)
+        # We need access to the original PDF file to rebuild from chars
+        # For now, return a message indicating we need the PDF path
+        return "Text rebuilding from chars requires PDF file access - feature in progress"
+    
+    def rebuild_text_with_superscripts(self, pdf_path: str, raised_text_list: List[Dict]) -> str:
+        """
+        Rebuild complete text from PDF chars with superscripts at exact coordinates
+        """
+        if not raised_text_list:
+            return self.extract_text_pdfplumber(pdf_path)
         
-        # Dates (various formats)
-        date_patterns = [
-            r'\d{1,2}/\d{1,2}/\d{4}',  # MM/DD/YYYY
-            r'\d{4}-\d{2}-\d{2}',  # YYYY-MM-DD
-            r'\b\w+\s+\d{1,2},\s+\d{4}',  # Month DD, YYYY
-        ]
+        superscript_map = {
+            '0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴',
+            '5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹'
+        }
         
-        for pattern in date_patterns:
-            matches = re.findall(pattern, text)
-            financial_data['dates'].extend(matches)
+        try:
+            import pdfplumber
+            
+            # Create lookup for superscripts by position
+            superscript_lookup = {}
+            for sup in raised_text_list:
+                if sup['text'].isdigit():
+                    # Use page, x, y as key with some tolerance
+                    key = (sup['page'], round(sup['x']), round(sup['y']))
+                    superscript_lookup[key] = sup
+            
+            rebuilt_pages = []
+            
+            with pdfplumber.open(pdf_path) as pdf:
+                for page_num, page in enumerate(pdf.pages):
+                    chars = page.chars
+                    if not chars:
+                        rebuilt_pages.append("")
+                        continue
+                    
+                    # Sort characters by position (top-to-bottom, left-to-right)
+                    chars.sort(key=lambda c: (round(c['top'], 1), c['x0']))
+                    
+                    # Group characters into lines
+                    lines = []
+                    current_line = []
+                    current_y = None
+                    line_tolerance = 3.0
+                    
+                    for char in chars:
+                        char_y = round(char['top'], 1)
+                        
+                        if current_y is None or abs(char_y - current_y) <= line_tolerance:
+                            current_line.append(char)
+                            current_y = char_y
+                        else:
+                            if current_line:
+                                lines.append(current_line)
+                            current_line = [char]
+                            current_y = char_y
+                    
+                    # Don't forget the last line
+                    if current_line:
+                        lines.append(current_line)
+                    
+                    # Rebuild each line with superscripts
+                    page_lines = []
+                    for line_chars in lines:
+                        line_chars.sort(key=lambda c: c['x0'])  # Sort left-to-right
+                        
+                        rebuilt_line = ""
+                        skip_chars = set()  # Characters to skip (they're superscripts)
+                        
+                        for i, char in enumerate(line_chars):
+                            if i in skip_chars:
+                                continue
+                            
+                            char_text = char['text']
+                            char_key = (page_num + 1, round(char['x0']), round(char['y0']))
+                            
+                            # Check if this character is a detected superscript
+                            if char_key in superscript_lookup or self._is_near_superscript(char, superscript_lookup, page_num + 1):
+                                # This is a superscript - convert it
+                                superscript_text = superscript_map.get(char_text, char_text)
+                                
+                                # Check if we should attach to previous character or standalone
+                                if (rebuilt_line and 
+                                    rebuilt_line[-1].isdigit() and 
+                                    self._is_close_to_previous(char, line_chars, i)):
+                                    # Attach directly to previous number
+                                    rebuilt_line += superscript_text
+                                else:
+                                    # Standalone superscript (footnote marker)
+                                    rebuilt_line += superscript_text
+                            else:
+                                # Regular character
+                                rebuilt_line += char_text
+                        
+                        if rebuilt_line.strip():
+                            page_lines.append(rebuilt_line)
+                    
+                    rebuilt_pages.append('\n'.join(page_lines))
+            
+            return '\n\n'.join(rebuilt_pages)
         
-        # Percentages
-        percentage_pattern = r'\d+\.?\d*%'
-        financial_data['percentages'] = re.findall(percentage_pattern, text)
+        except Exception as e:
+            print(f"Error rebuilding text from chars: {e}")
+            return self.extract_text_pdfplumber(pdf_path)
+    
+    def _is_near_superscript(self, char, superscript_lookup, page_num):
+        """Check if character is near a detected superscript position"""
+        char_x = round(char['x0'])
+        char_y = round(char['y0'])
+        tolerance = 2
         
-        # Account numbers (basic pattern)
-        account_pattern = r'\b\d{8,16}\b'
-        financial_data['account_numbers'] = re.findall(account_pattern, text)
+        for dx in range(-tolerance, tolerance + 1):
+            for dy in range(-tolerance, tolerance + 1):
+                key = (page_num, char_x + dx, char_y + dy)
+                if key in superscript_lookup:
+                    return True
+        return False
+    
+    def format_lines_with_superscripts_and_footnotes(self, pdf_path: str, debug: bool = True) -> Dict[str, Any]:
+        """
+        Rebuild PDF lines with superscripts and footnotes separated.
+        Returns structured data with lines, inline superscripts, and footnotes.
+        """
+        superscript_map = {
+            '0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴',
+            '5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹'
+        }
         
-        # Common financial terms
-        financial_terms = [
-            'revenue', 'profit', 'loss', 'assets', 'liabilities', 'equity',
-            'cash flow', 'balance sheet', 'income statement', 'dividend',
-            'interest', 'principal', 'investment', 'return', 'yield'
-        ]
+        results = {
+            "lines": [],
+            "superscripts": [],
+            "footnotes": []
+        }
         
-        found_terms = []
-        for term in financial_terms:
-            if re.search(r'\b' + term + r'\b', text, re.IGNORECASE):
-                found_terms.append(term)
+        import pdfplumber
+        with pdfplumber.open(pdf_path) as pdf:
+            for page_num, page in enumerate(pdf.pages):
+                chars = page.chars
+                if not chars:
+                    continue
+                
+                # Sort characters left-to-right
+                chars.sort(key=lambda c: (round(c['top'], 1), c['x0']))
+                
+                # Group into lines by y0 proximity
+                lines = {}
+                tolerance = 2.0
+                for char in chars:
+                    y_mid = (char['top'] + char['bottom']) / 2
+                    found_line = None
+                    for line_y in lines.keys():
+                        if abs(y_mid - line_y) <= tolerance:
+                            found_line = line_y
+                            break
+                    if found_line is None:
+                        lines[y_mid] = []
+                        found_line = y_mid
+                    lines[found_line].append(char)
+                
+                # Process each line
+                for line_y, line_chars in sorted(lines.items(), key=lambda x: x[0]):  # top-down
+                    line_chars.sort(key=lambda c: c['x0'])
+                    
+                    line_text = ""
+                    prev_x1 = None
+                    avg_char_width = (
+                        sum(c['x1'] - c['x0'] for c in line_chars) / len(line_chars)
+                    )
+                    
+                    # Calculate line average font size for superscript detection
+                    line_avg_size = sum(c['size'] for c in line_chars) / len(line_chars)
+                    
+                    # 3. Merge multi-digit superscripts by grouping consecutive digits
+                    digit_groups = []
+                    current_group = []
+                    
+                    for i, char in enumerate(line_chars):
+                        txt = char['text']
+                        is_digit = txt.isdigit()
+                        is_comma = txt == ","
+                        is_small = char['size'] < 0.9 * line_avg_size
+                        
+                        # Buffer both digits and commas together
+                        if (is_digit and is_small) or (is_comma and current_group):
+                            # Check if this should be part of current group
+                            if current_group:
+                                prev_char = current_group[-1]
+                                gap = char['x0'] - prev_char['x1']
+                                if gap < avg_char_width * 1.2:  # Close enough to merge
+                                    current_group.append(char)
+                                else:
+                                    digit_groups.append(current_group)
+                                    current_group = [char] if is_digit else []  # Only start new group with digit
+                            else:
+                                if is_digit:  # Only start group with digit, not comma
+                                    current_group = [char]
+                        else:
+                            if current_group:
+                                digit_groups.append(current_group)
+                                current_group = []
+                    
+                    if current_group:
+                        digit_groups.append(current_group)
+                    
+                    # Build line with merged superscripts
+                    processed_chars = set()
+                    
+                    for char in line_chars:
+                        if id(char) in processed_chars:
+                            continue
+                            
+                        # Add spacing if gap is large
+                        if prev_x1 is not None:
+                            gap = char['x0'] - prev_x1
+                            if gap > avg_char_width * 1.5:
+                                line_text += " "
+                        
+                        # Check if this char is part of a superscript group
+                        found_group = None
+                        for group in digit_groups:
+                            if char in group:
+                                found_group = group
+                                break
+                        
+                        if found_group:
+                            # Process entire group
+                            group_text = ''.join([c['text'] for c in found_group])
+                            
+                            # Normalize: merge comma-separated superscripts (6,7 → 67)
+                            normalized_group = group_text.replace(",", "").replace(" ", "")
+                            
+                            if debug and group_text != normalized_group:
+                                print(f"[DEBUG] Normalized superscript: '{group_text}' → '{normalized_group}'")
+                            
+                            # Check if footnote context
+                            first_idx = line_chars.index(found_group[0])
+                            prev_char = line_chars[first_idx - 1]['text'] if first_idx > 0 else ""
+                            next_idx = first_idx + len(found_group)
+                            next_char = line_chars[next_idx]['text'] if next_idx < len(line_chars) else ""
+                            
+                            is_footnote_context = (
+                                prev_char == ")" or next_char == ")" or
+                                prev_char in ",;" or next_char in ",;" or
+                                first_idx >= len(line_chars) - 3
+                            )
+                            
+                            if is_footnote_context:
+                                # Store as footnote, don't inline
+                                results["footnotes"].append({
+                                    "page": page_num + 1,
+                                    "text": normalized_group,
+                                    "context": f"{prev_char}|{next_char}",
+                                    "x": round(found_group[0]['x0'], 2),
+                                    "y": round(found_group[0]['y0'], 2)
+                                })
+                            else:
+                                # Build group text (strip leading/trailing spaces)
+                                group_text = ''.join([c['text'] for c in found_group]).strip()
+                                
+                                # Convert each character in the group
+                                sup_text = ''
+                                for ch in group_text:
+                                    if ch.isdigit():
+                                        sup_text += superscript_map.get(ch, ch)
+                                    elif ch == ',':
+                                        # Replace comma with raised modifier apostrophe
+                                        sup_text += '\u02B9'  # Unicode for ʹ
+                                    else:
+                                        sup_text += ch  # fallback (should rarely occur)
+                                
+                                # Remove trailing spaces if about to add a superscript
+                                line_text = line_text.rstrip()
+                                
+                                # If previous char is a digit, attach directly (no space)
+                                if line_text and line_text[-1].isdigit():
+                                    line_text += sup_text
+                                else:
+                                    line_text += sup_text
+                                
+                                results["superscripts"].append({
+                                    "page": page_num + 1,
+                                    "text": group_text,       # original text e.g. "6,7"
+                                    "converted": sup_text,    # converted text e.g. superscript version
+                                    "x": round(found_group[0]['x0'], 2),
+                                    "y": round(found_group[0]['y0'], 2)
+                                })
+                            
+                            # Mark all chars in group as processed
+                            for c in found_group:
+                                processed_chars.add(id(c))
+                            prev_x1 = found_group[-1]['x1']
+                        else:
+                            # Regular character
+                            line_text += char['text']
+                            prev_x1 = char['x1']
+                    
+                    if line_text.strip():  # Only add non-empty lines
+                        results["lines"].append(line_text.strip())
+                        
+                        if debug:
+                            print(f"[PAGE {page_num+1}] {line_text}")
         
-        financial_data['financial_terms'] = found_terms
+        return results
+    
+    def detect_superscripts(self, pdf_path: str, debug: bool = True) -> Dict[str, Any]:
+        """Detect superscripts using font size + spacing + context rules."""
+        superscripts = []
         
-        return financial_data
+        try:
+            import pdfplumber
+            
+            with pdfplumber.open(pdf_path) as pdf:
+                for page_num, page in enumerate(pdf.pages):
+                    chars = page.chars
+                    if not chars:
+                        continue
+                    
+                    if debug:
+                        print(f"\n=== PAGE {page_num + 1} ===")
+                    
+                    # Sort chars by position (left-to-right, top-to-bottom)
+                    chars.sort(key=lambda c: (round(c['top'], 1), c['x0']))
+                    
+                    # Build average character width (for spacing)
+                    avg_char_width = statistics.mean([c['x1'] - c['x0'] for c in chars])
+                    
+                    # Group consecutive digits
+                    digit_groups = []
+                    current_group = []
+                    
+                    for i, char in enumerate(chars):
+                        text = char['text'].strip()
+                        if text.isdigit():
+                            current_group.append((i, char))
+                        else:
+                            if current_group:
+                                digit_groups.append(current_group)
+                                current_group = []
+                    
+                    if current_group:
+                        digit_groups.append(current_group)
+                    
+                    # Analyze digit groups
+                    for group in digit_groups:
+                        if not group:
+                            continue
+                        
+                        group_text = ''.join([char['text'] for _, char in group])
+                        first_char = group[0][1]
+                        first_idx = group[0][0]
+                        
+                        # Skip long groups (likely normal numbers)
+                        if len(group_text) > 3:
+                            continue
+                        
+                        # Context characters
+                        prev_char = chars[first_idx - 1]['text'] if first_idx > 0 else ""
+                        next_idx = group[-1][0] + 1
+                        next_char = chars[next_idx]['text'] if next_idx < len(chars) else ""
+                        
+                        # Skip inline IDs (W-2, 1-4, 3/4, etc.)
+                        if prev_char.isalpha() or next_char.isalpha():
+                            continue
+                        if prev_char in "-/." or next_char in "-/.":
+                            continue
+                        
+                        # Compute group avg size
+                        group_size = statistics.mean([c['size'] for _, c in group])
+                        
+                        # Find line neighbors (same y band)
+                        line_tolerance = 2.0
+                        line_chars = [c for c in chars if abs(c['y0'] - first_char['y0']) <= line_tolerance]
+                        if not line_chars:
+                            continue
+                        
+                        line_avg_size = statistics.mean([c['size'] for c in line_chars])
+                        size_ratio = group_size / line_avg_size
+                        
+                        # Detect superscript
+                        is_superscript = False
+                        is_footnote = False
+                        reason = ""
+                        
+                        # Criterion 1: much smaller font
+                        if size_ratio < 0.80:
+                            is_superscript = True
+                            reason = f"ratio<{size_ratio:.2f}"
+                        
+                        # Criterion 2: smaller font + short group
+                        elif size_ratio < 0.90 and len(group_text) <= 2:
+                            is_superscript = True
+                            reason = f"short_small (ratio={size_ratio:.2f})"
+                        
+                        # Criterion 3: spacing → fix "6606" issue
+                        if not is_superscript and prev_char.isdigit():
+                            prev_obj = chars[first_idx - 1]
+                            gap = first_char['x0'] - prev_obj['x1']
+                            if size_ratio < 0.95 and gap < avg_char_width * 0.6:
+                                is_superscript = True
+                                reason = "gap_adjusted"
+                        
+                        # 1. Separate footnotes from inline superscripts
+                        if is_superscript:
+                            # Check if this is a footnote context
+                            if (prev_char == ")" or 
+                                next_char == ")" or
+                                prev_char in ",;" or
+                                next_char in ",;" or
+                                first_idx >= len(chars) - 3):  # near end of line
+                                is_footnote = True
+                                reason += " (footnote)"
+                            else:
+                                reason += " (inline)"
+                        
+                        # Skip if it's a footnote (we'll handle separately)
+                        if is_footnote:
+                            continue
+                        
+                        if debug:
+                            status = "✓ SUPERSCRIPT" if is_superscript else "✗ normal"
+                            print(f"  '{group_text}' size={group_size:.1f}, "
+                                  f"line_avg={line_avg_size:.1f}, ratio={size_ratio:.2f}, "
+                                  f"ctx='{prev_char}|{next_char}' -> {status} ({reason})")
+                        
+                        if is_superscript and not is_footnote:
+                            superscripts.append({
+                                'text': group_text,
+                                'page': page_num + 1,
+                                'x': round(first_char['x0'], 2),
+                                'y': round(first_char['y0'], 2),
+                                'font_size': round(group_size, 1),
+                                'line_avg_size': round(line_avg_size, 1),
+                                'size_ratio': round(size_ratio, 2),
+                                'reason': reason,
+                                'context': f"{prev_char}|{next_char}",
+                                'is_footnote': False
+                            })
+        
+        except Exception as e:
+            if debug:
+                print(f"Error in superscript detection: {e}")
+            return {'raised_text': [], 'error': str(e)}
+        
+        if debug:
+            print(f"\n=== SUMMARY ===")
+            print(f"Total superscripts found: {len(superscripts)}")
+            for sup in superscripts:
+                print(f"  Page {sup['page']}: '{sup['text']}' ({sup['reason']})")
+        
+        return {
+            'raised_text': superscripts,
+            'total_found': len(superscripts),
+            'error': None
+        }
+
+    
